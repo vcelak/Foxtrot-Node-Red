@@ -24,19 +24,49 @@ module.exports = function (RED) {
 
         var node = this;
 
-        this.writeServer = function (msg) {
+        // Přidání fronty a časovače do PlcComSConfigNode
+        this.sendQueue = [];
+        this.queueTimer = null;
+
+        this.processQueue = function () {
+            if (!node.connected || node.sendQueue.length === 0) {
+                node.queueTimer = null;
+                return;
+            }
+
+            var msg = node.sendQueue.shift();
             RED.log.debug('PlcComS ← ' + msg);
-            node.connection.write(msg + node.term);
-        }
+            
+            // Zápis do socketu s respektem k backpressure (plnému bufferu)
+            var canContinue = node.connection.write(msg + node.term);
+            
+            if (canContinue) {
+                // Další příkaz odešleme za 15 ms, aby se PLC nezahltilo
+                node.queueTimer = setTimeout(node.processQueue, 15);
+            } else {
+                // Pokud je TCP buffer plný, počkáme na jeho vyprázdnění
+                node.connection.once('drain', function () {
+                    node.queueTimer = setTimeout(node.processQueue, 15);
+                });
+            }
+        };
+
+        // Upravená funkce writeServer nyní vkládá zprávy do fronty
+        this.writeServer = function (msg) {
+            node.sendQueue.push(msg);
+            if (!node.queueTimer && node.connected) {
+                node.processQueue();
+            }
+        };
 
         this.registerFoxtrotNode = function (foxtrotNode) {
-
-            RED.log.debug("Registering foxtrot node");
+            RED.log.debug("Registering foxtrot node: " + foxtrotNode.id);
             foxtrotNode.status({ fill: "yellow", shape: "ring", text: "node-red:common.status.connecting" });
-            node.foxtrotNodes[foxtrotNode.pubvar.name] = foxtrotNode;
-
+            
+            // Změna: Ukládáme pod unikátním ID uzlu místo názvu proměnné
+            node.foxtrotNodes[foxtrotNode.id] = foxtrotNode;
+            
             if (Object.keys(node.foxtrotNodes).length === 1) node.connect();
-
             if (node.connected) {
                 foxtrotNode.status({ fill: "green", shape: "ring", text: "node-red:common.status.connected" });
                 if (foxtrotNode.type === 'foxtrot-input') {
@@ -47,27 +77,29 @@ module.exports = function (RED) {
         }
 
         this.deregisterFoxtrotNode = function (foxtrotNode, done) {
-
-            delete node.foxtrotNodes[foxtrotNode.pubvar.name];
-
+            // Změna: Mažeme podle ID uzlu
+            delete node.foxtrotNodes[foxtrotNode.id];
+            
             if (node.closing) return done();
-
             if (Object.keys(node.foxtrotNodes).length === 0) {
                 if (node.connected) {
-                    this.connection.once('close', function () {
-                        done();
-                    });
+                    this.connection.once('close', function () { done(); });
                     this.connection.destroy();
-                }
-                else {
-                    this.connection.destroy();
+                } else {
+                    if (this.connection) this.connection.destroy();
                     done();
                 }
-            }
-            else {
+            } else {
                 if (node.connected) {
                     foxtrotNode.status({ fill: "red", shape: "ring", text: "node-red:common.status.disconnected" });
-                    if (foxtrotNode.type === 'foxtrot-input') {
+                    
+                    // Zkontrolujeme, zda stejnou proměnnou nevyužívá ještě jiný vstupní uzel
+                    var stillUsed = Object.values(node.foxtrotNodes).some(function (n) {
+                        return n.type === 'foxtrot-input' && n.pubvar.name === foxtrotNode.pubvar.name;
+                    });
+
+                    // Příkaz DI (zakázání sledování změn) pošleme jen tehdy, když už proměnnou nikdo nesleduje
+                    if (foxtrotNode.type === 'foxtrot-input' && !stillUsed) {
                         node.writeServer('DI:' + foxtrotNode.pubvar.name);
                     }
                 }
@@ -89,80 +121,90 @@ module.exports = function (RED) {
             node.writeServer('SET:' + pubvar.name + ',' + val);
         }
 
-        this.process_response = function (response) {
+                this.process_response = function (response) {
             var [method, params] = response.split(/:(.*)/);
+            if (!params) return; // Pojistka proti neúplným zprávám
+
             switch (method) {
                 case 'DIFF':
                 case 'GET':
-                    var [pubvar, value] = params.split(',');
-                    if (!node.foxtrotNodes.hasOwnProperty(pubvar)) break;
+                    var [pubvar, rawValue] = params.split(',');
+                    
+                    // Projdeme všechny uzly a najdeme ty, které patří k této proměnné
+                    Object.values(node.foxtrotNodes).forEach(function (foxtrotNode) {
+                        if (foxtrotNode.pubvar.name !== pubvar) return;
 
-                    var foxtrotNode = node.foxtrotNodes[pubvar];
-                    foxtrotNode.status({ fill: "green", shape: "ring", text: "active" });
-                    if (foxtrotNode.type !== 'foxtrot-input') break;
+                        foxtrotNode.status({ fill: "green", shape: "ring", text: "active" });
+                        if (foxtrotNode.type !== 'foxtrot-input') return;
 
-                    if (foxtrotNode.format === 'native') {
-                        switch (foxtrotNode.pubvar.type) {
-                            case "BOOL":
-                                value = value.toLowerCase();
-                                value = (value === "true" || value === "1");
-                                break;
-                            default:
-                                if (foxtrotNode.pubvar.type.startsWith("STRING")) {
-                                    if (value.charAt(0) === '"' && value.charAt(value.length - 1) === '"') {
-                                        value = value.slice(1, -1);
+                        var value = rawValue;
+                        if (foxtrotNode.format === 'native') {
+                            switch (foxtrotNode.pubvar.type) {
+                                case "BOOL":
+                                    value = value.toLowerCase();
+                                    value = (value === "true" || value === "1");
+                                    break;
+                                default:
+                                    if (foxtrotNode.pubvar.type.startsWith("STRING")) {
+                                        if (value.charAt(0) === '"' && value.charAt(value.length - 1) === '"') {
+                                            value = value.slice(1, -1);
+                                        }
+                                    } else {
+                                        value = Number(value);
                                     }
-                                } else {
-                                    value = Number(value);
-                                }
-
+                            }
                         }
-                    }
-                    foxtrotNode.send({ topic: foxtrotNode.topic, payload: value });
+                        foxtrotNode.send({ topic: foxtrotNode.topic, payload: value });
+                    });
                     break;
 
                 case 'ERROR':
                     var [code, text] = params.split(/ (.*)/);
-                    switch (Number(code)) {
-                        case 33: // Unknown register name
-                            var pubvar = text.match(/'([^']+)'/)[1];
-                            if (!pubvar) break;
-                            if (!node.foxtrotNodes.hasOwnProperty(pubvar)) break;
-                            node.foxtrotNodes[pubvar].status({ fill: "grey", shape: "ring", text: "invalid" });
-                            break;
-
+                    if (Number(code) === 33) { // Unknown register name
+                        var match = text.match(/'([^']+)'/);
+                        if (!match) break;
+                        var pubvar = match[1];
+                        
+                        // Označíme jako neplatné všechny uzly s touto proměnnou
+                        Object.values(node.foxtrotNodes).forEach(function (foxtrotNode) {
+                            if (foxtrotNode.pubvar.name === pubvar) {
+                                foxtrotNode.status({ fill: "grey", shape: "ring", text: "invalid" });
+                            }
+                        });
                     }
                     break;
 
                 case 'WARNING':
-                    [code, text] = params.split(/ (.*)/);
-                    switch (Number(code)) {
-                        case 250: // changed public file
-                            Object.keys(node.foxtrotNodes).forEach(function (pubvar) {
-                                var foxtrotNode = node.foxtrotNodes[pubvar];
-                                if (foxtrotNode.type === 'foxtrot-input') {
-                                    node.writeServer('EN:' + foxtrotNode.pubvar.name + ' ' + foxtrotNode.pubvar.delta);
-                                }
-                                node.writeServer('GET:' + foxtrotNode.pubvar.name);
-                            });
+                    var [code, text] = params.split(/ (.*)/);
+                    if (Number(code) === 250) { // changed public file
+                        Object.values(node.foxtrotNodes).forEach(function (foxtrotNode) {
+                            if (foxtrotNode.type === 'foxtrot-input') {
+                                node.writeServer('EN:' + foxtrotNode.pubvar.name + ' ' + foxtrotNode.pubvar.delta);
+                            }
+                            node.writeServer('GET:' + foxtrotNode.pubvar.name);
+                        });
                     }
                     break;
             }
         }
 
         this.connect = function () {
-
             if (node.connected || node.connecting) return;
-
             node.connecting = true;
             node.connection = net.createConnection(node.port, node.host);
 
-            node.connection.on('connect', function (socket) {
+            node.connection.on('connect', function () {
                 node.connecting = false;
                 node.connected = true;
+                
+                // Vyčištění případných starých zpráv z fronty před novou inicializací
+                node.sendQueue = [];
+
                 Object.keys(node.foxtrotNodes).forEach(function (pubvar) {
                     var foxtrotNode = node.foxtrotNodes[pubvar];
                     foxtrotNode.status({ fill: "green", shape: "ring", text: "node-red:common.status.connected" });
+                    
+                    // Příkazy se nyní bezpečně zařadí do fronty místo okamžitého odeslání
                     if (foxtrotNode.type === 'foxtrot-input') {
                         node.writeServer('EN:' + foxtrotNode.pubvar.name + ' ' + foxtrotNode.pubvar.delta);
                     }
@@ -171,29 +213,38 @@ module.exports = function (RED) {
             });
 
             node.connection.on('data', function (data) {
-
                 var stringData = iconv.decode(data, 'win1250');
-
                 if (this.restData) {
                     stringData = this.restData + stringData;
                 }
-
-                var responses = stringData.split('\r\n');
-
-                this.restData = responses.pop(); // would be empty if complete response was received
-
+                // Použití node.term místo pevného \r\n (s pojistkou pro \r\n)
+                var delimiter = node.term || '\r\n';
+                var responses = stringData.split(delimiter);
+                this.restData = responses.pop();
+                
                 responses.forEach(response => {
-                    RED.log.debug('PlcComS → ' + response);
-                    node.process_response(response);
+                    if (response.trim() !== '') {
+                        RED.log.debug('PlcComS → ' + response);
+                        node.process_response(response);
+                    }
                 });
             });
 
             node.connection.on('close', function () {
                 node.connecting = false;
                 node.connected = false;
+                
+                // Zastavení zpracování fronty při odpojení
+                if (node.queueTimer) {
+                    clearTimeout(node.queueTimer);
+                    node.queueTimer = null;
+                }
+                node.sendQueue = [];
+
                 Object.keys(node.foxtrotNodes).forEach(function (pubvar) {
                     node.foxtrotNodes[pubvar].status({ fill: "red", shape: "ring", text: "node-red:common.status.disconnected" });
                 });
+                
                 if (!node.closing) {
                     setTimeout(function () {
                         Object.keys(node.foxtrotNodes).forEach(function (pubvar) {
@@ -205,13 +256,14 @@ module.exports = function (RED) {
             });
 
             node.connection.on('error', function (error) {
+                RED.log.error('PlcComS error: ' + error.message);
                 node.connecting = false;
                 node.connected = false;
                 Object.keys(node.foxtrotNodes).forEach(function (pubvar) {
                     node.foxtrotNodes[pubvar].status({ fill: "blue", shape: "ring", text: "node-red:common.status.error" });
                 });
             });
-        }
+        };
 
         this.on('close', function (done) {
             node.closing = true;
@@ -232,21 +284,17 @@ module.exports = function (RED) {
 
     function FoxtrotInputNode(config) {
         RED.nodes.createNode(this, config);
-
         this.plccoms = RED.nodes.getNode(config.plccoms);
         this.pubvar = config.pubvar ? JSON.parse(config.pubvar) : {};
         this.pubvar.delta = config.delta || "";
         this.topic = config.topic || this.pubvar.name || "";
         this.format = config.format || "text";
-
         var node = this;
-
         if (this.plccoms && this.pubvar.name) {
-
             this.plccoms.registerFoxtrotNode(this);
-
             this.on('close', function (done) {
-                node.plccoms.deregister(node, done);
+                // OPRAVENO: Změněno z deregister na deregisterFoxtrotNode
+                node.plccoms.deregisterFoxtrotNode(node, done);
             });
         }
     }
@@ -255,22 +303,17 @@ module.exports = function (RED) {
 
     function FoxtrotOutputNode(config) {
         RED.nodes.createNode(this, config);
-
         this.pubvar = config.pubvar ? JSON.parse(config.pubvar) : {};
         this.plccoms = RED.nodes.getNode(config.plccoms);
-
         var node = this;
-
         if (this.plccoms && this.pubvar.name) {
-
             this.plccoms.registerFoxtrotNode(this);
-
             this.on('input', function (msg) {
                 this.plccoms.setValue(node.pubvar, msg.payload);
             });
-
             this.on('close', function (done) {
-                node.plccoms.deregister(node, done);
+                // OPRAVENO: Změněno z deregister na deregisterFoxtrotNode
+                node.plccoms.deregisterFoxtrotNode(node, done);
             });
         }
     }
